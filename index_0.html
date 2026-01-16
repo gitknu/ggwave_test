@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Silent Ultrasonic Chat</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #121212; color: #eee; padding: 20px; max-width: 600px; margin: 0 auto; display: flex; flex-direction: column; height: 95vh; }
+        h1 { font-size: 1.2rem; text-align: center; color: #00d4ff; margin-bottom: 10px; }
+        #chat-log { flex-grow: 1; background: #1e1e1e; border: 1px solid #333; border-radius: 8px; padding: 10px; overflow-y: auto; margin-bottom: 15px; font-family: monospace; }
+        .msg { padding: 8px 12px; margin: 5px 0; border-radius: 15px; max-width: 80%; word-wrap: break-word; font-size: 0.9rem; }
+        .sent { background: #005c4b; align-self: flex-end; margin-left: auto; text-align: right; }
+        .received { background: #333; align-self: flex-start; margin-right: auto; }
+        .sys { text-align: center; color: #888; font-size: 0.75rem; width: 100%; margin: 10px 0; }
+        
+        #controls { display: flex; gap: 10px; }
+        input { flex-grow: 1; padding: 12px; border-radius: 25px; border: none; background: #2c2c2c; color: white; outline: none; }
+        button { padding: 10px 20px; border-radius: 25px; border: none; font-weight: bold; cursor: pointer; transition: 0.2s; }
+        #send-btn { background: #00d4ff; color: #121212; }
+        #start-btn { background: #28a745; color: white; width: 100%; padding: 20px; font-size: 1.2rem; margin-top: 50%; }
+        
+        .hidden { display: none !important; }
+        .blink { animation: blinker 1s linear infinite; color: #00d4ff; }
+        @keyframes blinker { 50% { opacity: 0; } }
+        
+        /* Spectrum Visualizer */
+        #visualizer-container { 
+            height: 60px; 
+            background: #111; 
+            width: 100%; 
+            margin-bottom: 10px; 
+            border-bottom: 1px solid #333;
+            overflow: hidden;
+            display: flex;
+            align-items: flex-end;
+        }
+        canvas { width: 100%; height: 100%; }
+    </style>
+</head>
+<body>
+
+    <!-- START SCREEN -->
+    <div id="setup-screen">
+        <h1>🔊 Silent Ultrasonic Chat</h1>
+        <p style="text-align: center; color: #aaa; font-size: 0.9rem;">
+            1. Volume: 80-90% (Don't max out)<br>
+            2. Grant Mic Permission<br>
+            3. Watch the graph when sending
+        </p>
+        <button id="start-btn">Tap to Start</button>
+    </div>
+
+    <!-- CHAT SCREEN -->
+    <div id="app-screen" class="hidden">
+        <h1>Ultrasonic Chat <span id="status-indicator">●</span></h1>
+        
+        <!-- CANVAS FOR VISUAL PROOF -->
+        <div id="visualizer-container">
+            <canvas id="visualizer"></canvas>
+        </div>
+        
+        <div id="chat-log">
+            <div class="msg sys">Ready. High Frequencies engaged.</div>
+        </div>
+
+        <div id="controls">
+            <input type="text" id="msg-input" placeholder="Message..." maxlength="50" autocomplete="off">
+            <button id="send-btn">Send</button>
+        </div>
+        <p id="debug" style="font-size: 10px; color: #555; text-align: center; margin-top: 5px;">0 bits/sec</p>
+    </div>
+
+<script>
+/**
+ * PURE JS ULTRASONIC MODEM (FSK) - SILENT VERSION
+ * 
+ * Frequencies shifted higher to reduce audibility.
+ * 18.5kHz (Sync), 19.2kHz (0), 20.0kHz (1)
+ * Note: Some cheap microphones cannot hear 20kHz. 
+ * If reception fails, lower volume or move devices closer.
+ */
+
+const CONFIG = {
+    freqSync: 18500, // Header tone (Was 17.5k)
+    freqZero: 19200, // Bit 0 (Was 18.5k)
+    freqOne:  20000, // Bit 1 (Was 19.5k)
+    bitDuration: 60, 
+    rampDuration: 0.005 // 5ms soft ramp to prevent "Clicking" sounds
+};
+
+let audioCtx, analyser, microphone;
+let isReceiving = false;
+let isTransmitting = false;
+
+// UI References
+const screens = { setup: document.getElementById('setup-screen'), app: document.getElementById('app-screen') };
+const chatLog = document.getElementById('chat-log');
+const debug = document.getElementById('debug');
+
+// Canvas Setup
+const canvas = document.getElementById('visualizer');
+const canvasCtx = canvas.getContext('2d');
+
+// --- INITIALIZATION ---
+document.getElementById('start-btn').addEventListener('click', async () => {
+    try {
+        const AudioContext = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new AudioContext();
+        
+        // Microphone Access - Ask for no processing to get raw high frequencies
+        const stream = await navigator.mediaDevices.getUserMedia({ 
+            audio: { 
+                echoCancellation: false, 
+                noiseSuppression: false, 
+                autoGainControl: false 
+            } 
+        });
+        
+        // Setup Analyzer
+        microphone = audioCtx.createMediaStreamSource(stream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 2048; 
+        analyser.smoothingTimeConstant = 0.5;
+        microphone.connect(analyser);
+
+        // UI Switch
+        screens.setup.classList.add('hidden');
+        screens.app.classList.remove('hidden');
+        
+        // Canvas Init
+        canvas.width = canvas.offsetWidth;
+        canvas.height = canvas.offsetHeight;
+
+        listenLoop();
+        
+    } catch (e) {
+        alert("Microphone Error: " + e.message);
+    }
+});
+
+// --- TRANSMITTER (SEND) ---
+document.getElementById('send-btn').addEventListener('click', sendMessage);
+document.getElementById('msg-input').addEventListener('keypress', (e) => { if(e.key === 'Enter') sendMessage(); });
+
+async function sendMessage() {
+    if (isTransmitting) return;
+    const input = document.getElementById('msg-input');
+    const text = input.value.trim();
+    if (!text) return;
+    
+    input.value = '';
+    isTransmitting = true;
+    updateStatus('Transmitting...', true);
+    addBubble(text, 'sent');
+
+    let binaryStr = textToBinary(text);
+    
+    // Headers (Sync Tones)
+    await playTone(CONFIG.freqSync, 300);
+    await wait(40); 
+
+    // Bits
+    for (let i = 0; i < binaryStr.length; i++) {
+        const freq = binaryStr[i] === '1' ? CONFIG.freqOne : CONFIG.freqZero;
+        await playTone(freq, CONFIG.bitDuration);
+    }
+
+    // End Signal
+    await wait(40);
+    await playTone(CONFIG.freqSync, 300);
+
+    isTransmitting = false;
+    updateStatus('Listening...');
+}
+
+function playTone(freq, duration) {
+    return new Promise(resolve => {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+        
+        // SMOOTH ENVELOPE (Prevents Clicking)
+        const now = audioCtx.currentTime;
+        const ramp = CONFIG.rampDuration;
+        const end = now + (duration/1000);
+
+        gain.gain.setValueAtTime(0, now);
+        // Fade In
+        gain.gain.linearRampToValueAtTime(1, now + ramp);
+        // Fade Out
+        gain.gain.setValueAtTime(1, end - ramp);
+        gain.gain.linearRampToValueAtTime(0, end);
+
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        
+        osc.start();
+        osc.stop(end + 0.05); // Stop slightly after fade out
+        
+        setTimeout(resolve, duration);
+    });
+}
+
+function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+// --- RECEIVER (LISTEN) ---
+let bitBuffer = [];
+let receivingActive = false;
+
+function listenLoop() {
+    if (!analyser) return;
+    requestAnimationFrame(listenLoop);
+    
+    const bufferLength = analyser.frequencyBinCount;
+    const dataArray = new Uint8Array(bufferLength);
+    analyser.getByteFrequencyData(dataArray);
+
+    drawVisualizer(dataArray, bufferLength);
+
+    if (isTransmitting) return;
+
+    // Map Frequencies to array indices
+    const hzPerBin = audioCtx.sampleRate / analyser.fftSize;
+    const idxZero = Math.floor(CONFIG.freqZero / hzPerBin);
+    const idxOne = Math.floor(CONFIG.freqOne / hzPerBin);
+    const idxSync = Math.floor(CONFIG.freqSync / hzPerBin);
+
+    const ampZero = getMaxAmp(dataArray, idxZero, 2);
+    const ampOne = getMaxAmp(dataArray, idxOne, 2);
+    const ampSync = getMaxAmp(dataArray, idxSync, 2);
+
+    // State Machine
+    if (!receivingActive) {
+        if (ampSync > 140) { // Sync detected
+            receivingActive = true;
+            bitBuffer = [];
+            updateStatus("Receiving...", true);
+        }
+    } else {
+        if (ampSync > 140 && bitBuffer.length > 8) {
+            processBuffer();
+            receivingActive = false;
+            updateStatus("Listening...");
+        } else if (ampOne > ampZero && ampOne > 40) {
+             bitBuffer.push(1);
+        } else if (ampZero > ampOne && ampZero > 40) {
+             bitBuffer.push(0);
+        } else {
+             bitBuffer.push(-1);
+        }
+        
+        if (bitBuffer.length > 5000) receivingActive = false; 
+    }
+}
+
+// Visualizer
+function drawVisualizer(dataArray, bufferLength) {
+    const width = canvas.width;
+    const height = canvas.height;
+    
+    canvasCtx.clearRect(0, 0, width, height);
+    canvasCtx.fillStyle = '#1e1e1e';
+    canvasCtx.fillRect(0, 0, width, height);
+
+    const barWidth = (width / bufferLength) * 1.5;
+    let x = 0;
+
+    for(let i = 0; i < bufferLength; i++) {
+        let barHeight = dataArray[i] / 255 * height;
+        const freq = i * (audioCtx.sampleRate / analyser.fftSize);
+        
+        // Highlight our new higher frequencies
+        if (freq > 18000 && freq < 21000) {
+            canvasCtx.fillStyle = `rgb(0, 212, 255)`; 
+            if(barHeight > 5) barHeight += 10; // Visual boost
+        } else {
+            canvasCtx.fillStyle = `rgb(50,50,50)`;
+        }
+
+        canvasCtx.fillRect(x, height - barHeight, barWidth, barHeight);
+        x += barWidth;
+    }
+}
+
+function getMaxAmp(data, index, range) {
+    let max = 0;
+    for(let i = index - range; i <= index + range; i++) {
+        if (index + range < data.length && data[i] > max) max = data[i];
+    }
+    return max;
+}
+
+function processBuffer() {
+    const cleanBits = bitBuffer.filter(b => b !== -1);
+    if (cleanBits.length < 5) return;
+
+    const samplesPerBit = Math.floor(CONFIG.bitDuration / 16.6); 
+    
+    let decodedBinary = "";
+    let currentRun = 1;
+    let lastBit = cleanBits[0];
+    
+    for(let i=1; i<cleanBits.length; i++) {
+        if (cleanBits[i] === lastBit) {
+            currentRun++;
+        } else {
+            let numBits = Math.round(currentRun / samplesPerBit);
+            if (numBits < 1) numBits = 1; 
+            for(let k=0; k<numBits; k++) decodedBinary += lastBit;
+            lastBit = cleanBits[i];
+            currentRun = 1;
+        }
+    }
+    let numBits = Math.round(currentRun / samplesPerBit);
+    if (numBits < 1) numBits = 1; 
+    for(let k=0; k<numBits; k++) decodedBinary += lastBit;
+
+    try {
+        const msg = binaryToText(decodedBinary);
+        if (msg && msg.length > 0 && /^[ -~]+$/.test(msg)) {
+            addBubble(msg, 'received');
+        } else {
+            console.log("Failed decode", decodedBinary);
+        }
+    } catch (e) { console.error(e); }
+}
+
+function textToBinary(txt) {
+    return txt.split('').map(char => char.charCodeAt(0).toString(2).padStart(8, '0')).join('');
+}
+
+function binaryToText(bin) {
+    let output = "";
+    for (let i = 0; i < bin.length; i += 8) {
+        const byte = bin.slice(i, i + 8);
+        if(byte.length === 8) output += String.fromCharCode(parseInt(byte, 2));
+    }
+    return output;
+}
+
+function addBubble(txt, type) {
+    const d = document.createElement('div');
+    d.className = `msg ${type}`;
+    d.innerText = txt;
+    chatLog.appendChild(d);
+    chatLog.scrollTop = chatLog.scrollHeight;
+}
+
+function updateStatus(txt, blink = false) {
+    const indicator = document.getElementById('status-indicator');
+    indicator.style.color = blink ? '#00d4ff' : '#555';
+    if(blink) indicator.classList.add('blink');
+    else indicator.classList.remove('blink');
+    debug.innerText = txt;
+}
+
+window.addEventListener('resize', () => {
+    if(canvas) {
+        canvas.width = canvas.offsetWidth;
+        canvas.height = canvas.offsetHeight;
+    }
+});
+</script>
+</body>
+</html>
